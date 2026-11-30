@@ -1,0 +1,39 @@
+name: Create Development Branch
+
+on:
+  workflow_dispatch:
+    inputs:
+      story_number:
+        description: Story or ticket number
+        required: true
+        type: string
+
+      short_description:
+        description: Short description
+        required: true
+        type: string
+
+      base_branch:
+        description: Base branch
+        required: true
+        type: string
+        default: main
+
+      override_branch_existence_check:
+        description: Reuse branch if it already exists
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  create-dev-branch:
+    uses: ./.github/workflows/reusable-create-dev-branch.yml
+
+    permissions:
+      contents: write
+
+    with:
+      story_number: ${{ inputs.story_number }}
+      short_description: ${{ inputs.short_description }}
+      base_branch: ${{ inputs.base_branch }}
+      override_branch_existence_check: ${{ inputs.override_branch_existence_check }}

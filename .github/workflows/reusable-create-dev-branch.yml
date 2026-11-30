@@ -1,0 +1,66 @@
+name: Reusable Create Development Branch
+
+on:
+  workflow_call:
+    inputs:
+      story_number:
+        required: true
+        type: string
+
+      short_description:
+        required: true
+        type: string
+
+      base_branch:
+        required: false
+        type: string
+        default: main
+
+      override_branch_existence_check:
+        required: false
+        type: boolean
+        default: false
+
+    outputs:
+      branch_name:
+        description: Created development branch
+        value: ${{ jobs.create-branch.outputs.branch_name }}
+
+jobs:
+  create-branch:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    outputs:
+      branch_name: ${{ steps.create.outputs.branch_name }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_branch }}
+          fetch-depth: 0
+
+      - name: Create Branch
+        id: create
+        uses: johnpham90/power-platform-devops/.github/actions/create-branch@main
+        with:
+          story_number: ${{ inputs.story_number }}
+          short_description: ${{ inputs.short_description }}
+          base_branch: ${{ inputs.base_branch }}
+          override_branch_existence_check: ${{ inputs.override_branch_existence_check }}
+
+      - name: Generate Summary
+        shell: bash
+        env:
+          BRANCH_NAME: ${{ steps.create.outputs.branch_name }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+        run: |
+          echo "## Development Branch" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Property | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Branch | $BRANCH_NAME |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Base | $BASE_BRANCH |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | Ready |" >> "$GITHUB_STEP_SUMMARY"
