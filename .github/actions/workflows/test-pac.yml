@@ -1,0 +1,21 @@
+name: Test PAC CLI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-pac:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install PAC CLI
+        uses: ./.github/actions/install-pac
+
+      - name: Test PAC CLI
+        run: pac solution help
