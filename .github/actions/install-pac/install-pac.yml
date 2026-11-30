@@ -1,0 +1,21 @@
+name: Install Power Platform CLI
+description: Installs PAC CLI on a GitHub Actions runner
+
+runs:
+  using: composite
+
+  steps:
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '8.0.x'
+
+    - name: Install PAC CLI
+      shell: bash
+      run: |
+        dotnet tool install --global Microsoft.PowerApps.CLI.Tool
+        echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+    - name: Verify PAC CLI
+      shell: bash
+      run: pac help
