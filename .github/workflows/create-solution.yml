@@ -1,0 +1,74 @@
+name: Create Solution
+
+on:
+  workflow_dispatch:
+    inputs:
+      story_number:
+        description: Story or ticket number
+        required: true
+        type: string
+
+      short_description:
+        description: Short description
+        required: true
+        type: string
+
+      publisher_name:
+        description: Publisher unique name
+        required: false
+        type: string
+        default: PACCLI
+
+      publisher_prefix:
+        description: Publisher prefix
+        required: false
+        type: string
+        default: paccli
+
+permissions:
+  contents: read
+
+jobs:
+  create-solution:
+    runs-on: ubuntu-latest
+    environment: dev
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Build Solution Name
+        id: name
+        shell: bash
+        env:
+          STORY_NUMBER: ${{ inputs.story_number }}
+          SHORT_DESCRIPTION: ${{ inputs.short_description }}
+        run: |
+          set -euo pipefail
+          STORY=$(printf '%s' "$STORY_NUMBER" | sed -E 's/[^A-Za-z0-9]+/_/g; s/^_+//; s/_+$//')
+          DESC=$(printf '%s' "$SHORT_DESCRIPTION" | sed -E 's/[^A-Za-z0-9]+/_/g; s/^_+//; s/_+$//')
+          echo "solution_name=PAC_CLI_${STORY}_${DESC}" >> "$GITHUB_OUTPUT"
+
+      - name: Create Solution
+        id: create
+        uses: ./.github/actions/create-solution
+        with:
+          environment_url: ${{ vars.DATAVERSE_URL }}
+          tenant_id: ${{ secrets.TENANT_ID }}
+          client_id: ${{ secrets.CLIENT_ID }}
+          client_secret: ${{ secrets.CLIENT_SECRET }}
+          solution_name: ${{ steps.name.outputs.solution_name }}
+          publisher_name: ${{ inputs.publisher_name }}
+          publisher_prefix: ${{ inputs.publisher_prefix }}
+
+      - name: Generate Summary
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ steps.name.outputs.solution_name }}
+          SOLUTION_ID: ${{ steps.create.outputs.solution_id }}
+        run: |
+          echo "## Solution Created" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Property | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Name | $SOLUTION_NAME |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ID | $SOLUTION_ID |" >> "$GITHUB_STEP_SUMMARY"

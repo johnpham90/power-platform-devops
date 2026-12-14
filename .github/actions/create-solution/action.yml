@@ -1,0 +1,120 @@
+name: Create Dataverse Solution
+description: Creates a publisher (if missing) and an unmanaged solution in a Dataverse environment
+
+inputs:
+  environment_url:
+    description: Dataverse environment URL, e.g. https://org.crm.dynamics.com
+    required: true
+  tenant_id:
+    description: Entra tenant ID
+    required: true
+  client_id:
+    description: Service principal application (client) ID
+    required: true
+  client_secret:
+    description: Service principal client secret
+    required: true
+  solution_name:
+    description: Solution unique name (letters, digits, underscore; must start with a letter)
+    required: true
+  publisher_name:
+    description: Publisher unique name
+    required: false
+    default: PACCLI
+  publisher_prefix:
+    description: Publisher customization prefix (2-8 alphanumeric, starts with a letter)
+    required: false
+    default: paccli
+  version:
+    description: Initial solution version
+    required: false
+    default: 1.0.0.0
+
+outputs:
+  solution_id:
+    description: Solution ID
+    value: ${{ steps.create.outputs.solution_id }}
+
+runs:
+  using: composite
+
+  steps:
+    - name: Create Solution
+      id: create
+      shell: bash
+      env:
+        ENV_URL: ${{ inputs.environment_url }}
+        TENANT_ID: ${{ inputs.tenant_id }}
+        CLIENT_ID: ${{ inputs.client_id }}
+        CLIENT_SECRET: ${{ inputs.client_secret }}
+        SOLUTION_NAME: ${{ inputs.solution_name }}
+        PUBLISHER_NAME: ${{ inputs.publisher_name }}
+        PUBLISHER_PREFIX: ${{ inputs.publisher_prefix }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        ENV_URL="${ENV_URL%/}"
+        PREFIX=$(printf '%s' "$PUBLISHER_PREFIX" | tr '[:upper:]' '[:lower:]')
+
+        if [[ ! "$SOLUTION_NAME" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+          echo "::error::Solution name must start with a letter and contain only letters, digits, underscores"
+          exit 1
+        fi
+        if [[ ! "$PREFIX" =~ ^[a-z][a-z0-9]{1,7}$ ]]; then
+          echo "::error::Publisher prefix must be 2-8 alphanumeric characters starting with a letter"
+          exit 1
+        fi
+        if [[ ! "$PUBLISHER_NAME" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+          echo "::error::Invalid publisher name"
+          exit 1
+        fi
+
+        TOKEN=$(curl -sS --fail-with-body -X POST \
+          "https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token" \
+          --data-urlencode "grant_type=client_credentials" \
+          --data-urlencode "client_id=${CLIENT_ID}" \
+          --data-urlencode "client_secret=${CLIENT_SECRET}" \
+          --data-urlencode "scope=${ENV_URL}/.default" | jq -r '.access_token')
+        echo "::add-mask::$TOKEN"
+
+        API="${ENV_URL}/api/data/v9.2"
+        HDRS=(-H "Authorization: Bearer ${TOKEN}" -H "Accept: application/json" \
+              -H "OData-MaxVersion: 4.0" -H "OData-Version: 4.0" \
+              -H "Content-Type: application/json")
+
+        # Existing solution check
+        EXISTING=$(curl -sS --fail-with-body "${HDRS[@]}" \
+          "${API}/solutions?\$select=solutionid&\$filter=uniquename%20eq%20'${SOLUTION_NAME}'" \
+          | jq -r '.value[0].solutionid // empty')
+        if [[ -n "$EXISTING" ]]; then
+          echo "::error::Solution ${SOLUTION_NAME} already exists (${EXISTING})"
+          exit 1
+        fi
+
+        # Publisher lookup / create
+        PUBLISHER_ID=$(curl -sS --fail-with-body "${HDRS[@]}" \
+          "${API}/publishers?\$select=publisherid&\$filter=uniquename%20eq%20'${PUBLISHER_NAME}'" \
+          | jq -r '.value[0].publisherid // empty')
+
+        if [[ -z "$PUBLISHER_ID" ]]; then
+          echo "Creating publisher ${PUBLISHER_NAME}"
+          BODY=$(jq -n --arg n "$PUBLISHER_NAME" --arg p "$PREFIX" \
+            '{uniquename:$n, friendlyname:$n, customizationprefix:$p, customizationoptionvalueprefix:10000}')
+          curl -sS --fail-with-body -X POST "${HDRS[@]}" -d "$BODY" "${API}/publishers" -o /dev/null
+          PUBLISHER_ID=$(curl -sS --fail-with-body "${HDRS[@]}" \
+            "${API}/publishers?\$select=publisherid&\$filter=uniquename%20eq%20'${PUBLISHER_NAME}'" \
+            | jq -r '.value[0].publisherid')
+        fi
+
+        # Create solution
+        BODY=$(jq -n --arg n "$SOLUTION_NAME" --arg v "$VERSION" --arg pid "$PUBLISHER_ID" \
+          '{uniquename:$n, friendlyname:$n, version:$v, "publisherid@odata.bind":("/publishers(" + $pid + ")")}')
+        curl -sS --fail-with-body -X POST "${HDRS[@]}" -d "$BODY" "${API}/solutions" -o /dev/null
+
+        SOLUTION_ID=$(curl -sS --fail-with-body "${HDRS[@]}" \
+          "${API}/solutions?\$select=solutionid&\$filter=uniquename%20eq%20'${SOLUTION_NAME}'" \
+          | jq -r '.value[0].solutionid')
+
+        echo "solution_id=$SOLUTION_ID" >> "$GITHUB_OUTPUT"
+        echo "Solution ${SOLUTION_NAME} created (${SOLUTION_ID})"
