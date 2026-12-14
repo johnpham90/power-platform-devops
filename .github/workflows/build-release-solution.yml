@@ -1,0 +1,255 @@
+name: Build Release Solution
+
+on:
+  workflow_dispatch:
+    inputs:
+      solution_name:
+        description: Individual solution to export from Dev and add to the Release solution
+        required: true
+        type: string
+
+      release_solution_name:
+        description: Unmanaged aggregation solution in INT
+        required: true
+        type: string
+        default: PAC_CLI_Release
+
+      release_version:
+        description: Four-part version to assign to the managed Release package
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  export-from-dev:
+    runs-on: ubuntu-latest
+    environment: dev
+
+    steps:
+      - name: Validate Inputs
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ inputs.solution_name }}
+          RELEASE_SOLUTION_NAME: ${{ inputs.release_solution_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOLUTION_NAME" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+            echo "::error::Invalid individual solution name"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_SOLUTION_NAME" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+            echo "::error::Invalid Release solution name"
+            exit 1
+          fi
+          if [[ "$SOLUTION_NAME" == "$RELEASE_SOLUTION_NAME" ]]; then
+            echo "::error::Individual and Release solution names must be different"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release version must contain four numeric parts, for example 1.0.0.1"
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install PAC CLI
+        uses: ./.github/actions/install-pac
+
+      - name: Authenticate to Dev Environment
+        shell: bash
+        env:
+          ENV_URL: ${{ vars.DATAVERSE_URL }}
+          TENANT_ID: ${{ secrets.TENANT_ID }}
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
+        run: |
+          pac auth create \
+            --environment "$ENV_URL" \
+            --tenant "$TENANT_ID" \
+            --applicationId "$CLIENT_ID" \
+            --clientSecret "$CLIENT_SECRET"
+
+      - name: Export Individual Solution as Managed
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ inputs.solution_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-solution"
+          pac solution export \
+            --name "$SOLUTION_NAME" \
+            --path "$RUNNER_TEMP/source-solution/${SOLUTION_NAME}.zip" \
+            --managed \
+            --overwrite
+
+      - name: Upload Individual Solution
+        uses: actions/upload-artifact@v4
+        with:
+          name: individual-solution-${{ github.run_id }}
+          path: ${{ runner.temp }}/source-solution/${{ inputs.solution_name }}.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  build-release-in-int:
+    needs: export-from-dev
+    runs-on: ubuntu-latest
+    environment: int
+    concurrency:
+      group: build-release-in-int
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install PAC CLI
+        uses: ./.github/actions/install-pac
+
+      - name: Download Individual Solution
+        uses: actions/download-artifact@v4
+        with:
+          name: individual-solution-${{ github.run_id }}
+          path: ${{ runner.temp }}/source-solution
+
+      - name: Authenticate to INT Environment
+        shell: bash
+        env:
+          ENV_URL: ${{ vars.DATAVERSE_URL }}
+          TENANT_ID: ${{ secrets.TENANT_ID }}
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
+        run: |
+          pac auth create \
+            --environment "$ENV_URL" \
+            --tenant "$TENANT_ID" \
+            --applicationId "$CLIENT_ID" \
+            --clientSecret "$CLIENT_SECRET"
+
+      - name: Import Managed Individual Solution into INT
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ inputs.solution_name }}
+        run: |
+          set -euo pipefail
+          pac solution import \
+            --path "$RUNNER_TEMP/source-solution/${SOLUTION_NAME}.zip" \
+            --publish-changes
+
+      - name: Ensure Unmanaged Release Solution Exists in INT
+        id: release-solution
+        uses: ./.github/actions/create-solution
+        with:
+          environment_url: ${{ vars.DATAVERSE_URL }}
+          tenant_id: ${{ secrets.TENANT_ID }}
+          client_id: ${{ secrets.CLIENT_ID }}
+          client_secret: ${{ secrets.CLIENT_SECRET }}
+          solution_name: ${{ inputs.release_solution_name }}
+          allow_existing: 'true'
+
+      - name: Set Release Solution Version
+        shell: bash
+        env:
+          RELEASE_SOLUTION_NAME: ${{ inputs.release_solution_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          pac solution online-version \
+            --solution-name "$RELEASE_SOLUTION_NAME" \
+            --solution-version "$RELEASE_VERSION"
+
+      - name: Add Individual Solution Components to Release
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ inputs.solution_name }}
+          RELEASE_SOLUTION_NAME: ${{ inputs.release_solution_name }}
+        run: |
+          set -euo pipefail
+          SOURCE_ZIP="$RUNNER_TEMP/source-solution/${SOLUTION_NAME}.zip"
+          COMPONENTS_FILE="$RUNNER_TEMP/solution-components.tsv"
+
+          python3 - "$SOURCE_ZIP" > "$COMPONENTS_FILE" <<'PY'
+          import sys
+          import zipfile
+          import xml.etree.ElementTree as ET
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              solution_path = next(
+                  (name for name in archive.namelist() if name.lower().endswith("solution.xml")),
+                  None,
+              )
+              if solution_path is None:
+                  raise SystemExit("Solution.xml was not found in the exported solution")
+              root = ET.fromstring(archive.read(solution_path))
+
+          components = []
+          for element in root.iter():
+              if element.tag.rsplit("}", 1)[-1] != "RootComponent":
+                  continue
+              component_type = element.get("type")
+              component_id = element.get("id") or element.get("schemaName")
+              if not component_type or not component_id:
+                  raise SystemExit("A root component is missing its type or ID/schema name")
+              components.append((component_type, component_id.strip("{}")))
+
+          if not components:
+              raise SystemExit("The exported individual solution has no root components")
+
+          for component_type, component_id in components:
+              print(f"{component_type}\t{component_id}")
+          PY
+
+          COMPONENT_COUNT=$(wc -l < "$COMPONENTS_FILE")
+          while IFS=$'\t' read -r COMPONENT_TYPE COMPONENT_ID; do
+            pac solution add-solution-component \
+              --solutionUniqueName "$RELEASE_SOLUTION_NAME" \
+              --component "$COMPONENT_ID" \
+              --componentType "$COMPONENT_TYPE" \
+              --AddRequiredComponents
+          done < "$COMPONENTS_FILE"
+
+          echo "Added $COMPONENT_COUNT root components and their required components." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish INT Customizations
+        run: pac solution publish
+
+      - name: Export Managed Release Solution
+        shell: bash
+        env:
+          RELEASE_SOLUTION_NAME: ${{ inputs.release_solution_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-solution"
+          pac solution export \
+            --name "$RELEASE_SOLUTION_NAME" \
+            --path "$RUNNER_TEMP/release-solution/${RELEASE_SOLUTION_NAME}.zip" \
+            --managed \
+            --overwrite
+
+      - name: Upload Managed Release Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-solution-${{ github.run_id }}
+          path: ${{ runner.temp }}/release-solution/${{ inputs.release_solution_name }}.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Generate Summary
+        shell: bash
+        env:
+          SOLUTION_NAME: ${{ inputs.solution_name }}
+          RELEASE_SOLUTION_NAME: ${{ inputs.release_solution_name }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          echo "## Managed Release Package Built" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Property | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Individual solution | $SOLUTION_NAME |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Release solution | $RELEASE_SOLUTION_NAME |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Version | $RELEASE_VERSION |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Artifact | release-solution-${GITHUB_RUN_ID} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Build run ID | $GITHUB_RUN_ID |" >> "$GITHUB_STEP_SUMMARY"

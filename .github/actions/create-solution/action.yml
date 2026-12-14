@@ -29,6 +29,10 @@ inputs:
     description: Initial solution version
     required: false
     default: 1.0.0.0
+  allow_existing:
+    description: Reuse an existing unmanaged solution instead of failing
+    required: false
+    default: 'false'
 
 outputs:
   solution_id:
@@ -51,6 +55,7 @@ runs:
         PUBLISHER_NAME: ${{ inputs.publisher_name }}
         PUBLISHER_PREFIX: ${{ inputs.publisher_prefix }}
         VERSION: ${{ inputs.version }}
+        ALLOW_EXISTING: ${{ inputs.allow_existing }}
       run: |
         set -euo pipefail
 
@@ -85,11 +90,21 @@ runs:
 
         # Existing solution check
         EXISTING=$(curl -sS --fail-with-body "${HDRS[@]}" \
-          "${API}/solutions?\$select=solutionid&\$filter=uniquename%20eq%20'${SOLUTION_NAME}'" \
-          | jq -r '.value[0].solutionid // empty')
+          "${API}/solutions?\$select=solutionid,ismanaged&\$filter=uniquename%20eq%20'${SOLUTION_NAME}'" \
+          | jq -r 'if .value[0] then [.value[0].solutionid, .value[0].ismanaged] | @tsv else empty end')
         if [[ -n "$EXISTING" ]]; then
-          echo "::error::Solution ${SOLUTION_NAME} already exists (${EXISTING})"
-          exit 1
+          IFS=$'\t' read -r EXISTING_ID EXISTING_MANAGED <<< "$EXISTING"
+          if [[ "$ALLOW_EXISTING" != "true" ]]; then
+            echo "::error::Solution ${SOLUTION_NAME} already exists (${EXISTING_ID})"
+            exit 1
+          fi
+          if [[ "$EXISTING_MANAGED" == "true" ]]; then
+            echo "::error::Solution ${SOLUTION_NAME} exists as managed; an unmanaged solution is required"
+            exit 1
+          fi
+          echo "solution_id=$EXISTING_ID" >> "$GITHUB_OUTPUT"
+          echo "Using existing unmanaged solution ${SOLUTION_NAME} (${EXISTING_ID})"
+          exit 0
         fi
 
         # Publisher lookup / create

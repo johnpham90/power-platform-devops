@@ -1,0 +1,84 @@
+name: Promote Release Solution
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Run ID from Build Release Solution
+        required: true
+        type: string
+
+      target_environment:
+        description: Environment to receive the managed Release solution
+        required: true
+        type: choice
+        options:
+          - qa
+          - pprod
+          - prod
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target_environment }}
+
+    steps:
+      - name: Validate Build Run ID
+        shell: bash
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          if [[ ! "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Build run ID must be numeric"
+            exit 1
+          fi
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install PAC CLI
+        uses: ./.github/actions/install-pac
+
+      - name: Download Managed Release Package
+        uses: actions/download-artifact@v4
+        with:
+          name: release-solution-${{ inputs.source_run_id }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-solution
+
+      - name: Authenticate to Target Environment
+        shell: bash
+        env:
+          ENV_URL: ${{ vars.DATAVERSE_URL }}
+          TENANT_ID: ${{ secrets.TENANT_ID }}
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
+        run: |
+          pac auth create \
+            --environment "$ENV_URL" \
+            --tenant "$TENANT_ID" \
+            --applicationId "$CLIENT_ID" \
+            --clientSecret "$CLIENT_SECRET"
+
+      - name: Import Managed Release Solution
+        shell: bash
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.target_environment }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          RELEASE_ZIP=$(find "$RUNNER_TEMP/release-solution" -maxdepth 1 -type f -name '*.zip' -print -quit)
+          if [[ -z "$RELEASE_ZIP" ]]; then
+            echo "::error::Managed Release solution artifact contains no ZIP package"
+            exit 1
+          fi
+          pac solution import \
+            --path "$RELEASE_ZIP" \
+            --publish-changes
+          echo "Imported managed Release package from build run $SOURCE_RUN_ID into $TARGET_ENVIRONMENT." \
+            >> "$GITHUB_STEP_SUMMARY"
